@@ -1,0 +1,38 @@
+{
+  "name": "langchain-nodejs-app",
+  "version": "1.0.3",
+  "description": "A Node.js application using LangChain.js",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "tsx index.ts",
+    "dev": "tsx watch index.ts"
+  },
+  "dependencies": {
+    "@langchain/langgraph": "^0.4.3",
+    "@langchain/mcp-adapters": "^0.6.0",
+    "@langchain/openai": "^0.6.4",
+    "dotenv": "^17.2.1",
+    "express": "^5.1.0",
+    "langchain": "^0.3.30",
+    "open": "^10.2.0",
+    "strict-url-sanitise": "^0.0.1"
+  },
+  "keywords": [
+    "langchain",
+    "nodejs",
+    "ai"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "https://pkg.pr.new/geelen/typescript-sdk/@modelcontextprotocol/sdk@877f4bf",
+    "@types/express": "^5.0.3",
+    "@types/node": "^24.2.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.20.3",
+    "prettier": "^3.6.2",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.2"
+  }
+}
