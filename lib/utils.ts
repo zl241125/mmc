@@ -191,6 +191,7 @@ export async function connectToRemoteServer(
   authInitializer: AuthInitializer,
   transportStrategy: TransportStrategy = 'http-first',
   recursionReasons: Set<string> = new Set(),
+  options: { skipReconnectAfterAuth?: boolean } = {},
 ): Promise<Transport> {
   log(`[${pid}] Connecting to remote server: ${serverUrl}`)
   const url = new URL(serverUrl)
@@ -286,6 +287,7 @@ export async function connectToRemoteServer(
         authInitializer,
         sseTransport ? 'http-only' : 'sse-only',
         recursionReasons,
+        options,
       )
     } else if (error instanceof UnauthorizedError || (error instanceof Error && error.message.includes('Unauthorized'))) {
       log('Authentication required. Initializing auth...')
@@ -327,13 +329,19 @@ export async function connectToRemoteServer(
           throw new Error(errorMessage)
         }
 
+        // Check if we should skip reconnect after auth
+        if (options.skipReconnectAfterAuth) {
+          log('Skipping reconnection after auth (as requested)')
+          return transport
+        }
+
         // Track this reason for recursion
         recursionReasons.add(REASON_AUTH_NEEDED)
         log(`Recursively reconnecting for reason: ${REASON_AUTH_NEEDED}`)
         if (DEBUG) debugLog('Recursively reconnecting after auth', { recursionReasons: Array.from(recursionReasons) })
 
         // Recursively call connectToRemoteServer with the updated recursion tracking
-        return connectToRemoteServer(client, serverUrl, authProvider, headers, authInitializer, transportStrategy, recursionReasons)
+        return connectToRemoteServer(client, serverUrl, authProvider, headers, authInitializer, transportStrategy, recursionReasons, options)
       } catch (authError: any) {
         log('Authorization error:', authError)
         if (DEBUG)
@@ -438,8 +446,16 @@ export function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbackServe
     options.events.emit('auth-code-received', code)
   })
 
+  let serverResolve: (() => void) | null = null
+  const serverReadyPromise = new Promise<void>((resolve) => {
+    serverResolve = resolve
+  })
+  
   const server = app.listen(options.port, () => {
     log(`OAuth callback server running at http://127.0.0.1:${options.port}`)
+    if (serverResolve) {
+      serverResolve()
+    }
   })
 
   const waitForAuthCode = (): Promise<string> => {
@@ -455,7 +471,7 @@ export function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbackServe
     })
   }
 
-  return { server, authCode, waitForAuthCode, authCompletedPromise }
+  return { server, authCode, waitForAuthCode, authCompletedPromise, serverReadyPromise }
 }
 
 /**

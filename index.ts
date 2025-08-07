@@ -1,13 +1,10 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ChatOpenAI } from "@langchain/openai";
 import { createReactAgent } from "@langchain/langgraph/prebuilt";
-import { loadMcpTools, MultiServerMCPClient } from "@langchain/mcp-adapters";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { NodeOAuthClientProvider } from './lib/node-oauth-client-provider'
+import { MultiServerMCPClient } from "@langchain/mcp-adapters";
+import { UnifiedOAuthClientProvider } from './lib/unified-oauth-client-provider'
 
 import dotenv from 'dotenv';
+import { EnhancedNodeOAuthClientProvider } from "./lib/enhanced-node-oauth-client-provider";
 dotenv.config();
 
 // Initialize the ChatOpenAI model
@@ -19,76 +16,54 @@ const model = new ChatOpenAI({
   }
 });
 
-// Automatically starts and connects to a MCP reference server
-// const transport = new StdioClientTransport({
-//   command: "npx",
-//   args: ["-y", "mcp-remote","http://localhost:8788/mcp"],
-// });
-
-import { connectToRemoteServer, getServerUrlHash } from "./lib/utils";
-import { EventEmitter } from "events";
-import { createLazyAuthCoordinator } from './lib/coordination'
-
-const serverUrl = "http://localhost:8788/mcp"
+const serverUrl = "https://fms-lx.666444.best/mcp"
 const callbackPort = 12334
 
-// Set up event emitter for auth flow
-const events = new EventEmitter()
-
-// Get the server URL hash for lockfile operations
-const serverUrlHash = getServerUrlHash(serverUrl)
-
-// Set server hash globally for debug logging
-global.currentServerUrlHash = serverUrlHash
-
-// Create OAuth provider instance
-const authProvider = new NodeOAuthClientProvider({
+// Create unified OAuth provider with automatic authentication
+const authProvider = EnhancedNodeOAuthClientProvider.createWithAutoAuth({
   serverUrl,
   callbackPort,
   host: "localhost",
-  clientName: 'MCP CLI Proxy'
+  clientName: 'MCP CLI Client',
+  // autoAuthenticate: true is the default, so we don't need to specify it
 })
-// Create a lazy auth coordinator
-const authCoordinator = createLazyAuthCoordinator(serverUrlHash, callbackPort, events)
-// Define an auth initializer function
-const authInitializer = async () => {
-  const authState = await authCoordinator.initializeAuth()
-
-  // Store server in outer scope for cleanup
-
-  // If auth was completed by another instance, just log that we'll use the auth from disk
-  if (authState.skipBrowserAuth) {
-    console.log('Authentication was completed by another instance - will use tokens from disk')
-    // TODO: remove, the callback is happening before the tokens are exchanged
-    //  so we're slightly too early
-    await new Promise((res) => setTimeout(res, 1_000))
-  }
-
-  return {
-    waitForAuthCode: authState.waitForAuthCode,
-    skipBrowserAuth: authState.skipBrowserAuth,
-  }
-}
-// Connect to remote server with lazy authentication
-const remoteTransport = await connectToRemoteServer(null, serverUrl, authProvider, {}, authInitializer, "http-first")
-await remoteTransport.close()
 
 const client = new MultiServerMCPClient({
   mcpServers: {
     feishu: {
-      url:"http://localhost:8788/mcp",
+      url:"https://fms-lx.666444.best/mcp",
       authProvider
     },
   },
   useStandardContentBlocks: true,
 });
+// Get tools from the server
+console.log('Initializing MCP client...')
 let tools: any[] = []
 try {
   tools = await client.getTools();
-} catch (error) {
+  console.log(`Successfully retrieved ${tools.length} tools from server`)
   
+  // Display available tools
+  if (tools.length > 0) {
+    console.log('\nAvailable tools:')
+    tools.forEach((tool, index) => {
+      console.log(`  ${index + 1}. ${tool.name} - ${tool.description}`)
+    })
+  }
+} catch (error) {
+  console.error('Error getting tools:', error)
+  process.exit(1)
 }
-console.log(tools.length)
+
+// Clean up resources
+try {
+  await client.close()
+  await authProvider.cleanup()
+  console.log('\nCleanup completed successfully')
+} catch (cleanupError) {
+  console.error('Cleanup error:', cleanupError)
+}
 // // Create the React agent
 // const agent = createReactAgent({
 //   llm: model,

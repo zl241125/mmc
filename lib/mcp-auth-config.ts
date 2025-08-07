@@ -1,7 +1,7 @@
 import path from 'path'
 import os from 'os'
 import fs from 'fs/promises'
-import { log, MCP_REMOTE_VERSION } from './utils'
+import { log, debugLog, DEBUG, MCP_REMOTE_VERSION } from './utils'
 
 /**
  * MCP Remote Authentication Configuration
@@ -142,11 +142,10 @@ export async function readJsonFile<T>(serverUrlHash: string, filename: string, s
     const filePath = getConfigFilePath(serverUrlHash, filename)
     const content = await fs.readFile(filePath, 'utf-8')
     const result = await schema.parseAsync(JSON.parse(content))
-    console.log({ filename: result })
     return result
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      console.log(`File ${filename} does not exist`)
+      if (DEBUG) debugLog(`File ${filename} does not exist`)
       return undefined
     }
     log(`Error reading ${filename}:`, error)

@@ -142,7 +142,6 @@ export class NodeOAuthClientProvider implements OAuthClientProvider {
    * @param tokens The tokens to save
    */
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    console.log(tokens.expires_in+"")
     if (DEBUG) {
       const timeLeft = tokens.expires_in || 0
 

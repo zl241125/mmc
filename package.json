@@ -1,12 +1,14 @@
 {
   "name": "langchain-nodejs-app",
-  "version": "1.0.3",
+  "version": "1.0.12",
   "description": "A Node.js application using LangChain.js",
   "main": "index.js",
   "type": "module",
   "scripts": {
     "start": "tsx index.ts",
-    "dev": "tsx watch index.ts"
+    "dev": "tsx watch index.ts",
+    "dev:debug": "set DEBUG=true && tsx watch index.ts",
+    "start:debug": "set DEBUG=true && tsx index.ts"
   },
   "dependencies": {
     "@langchain/langgraph": "^0.4.3",

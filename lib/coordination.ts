@@ -224,15 +224,24 @@ export async function coordinateAuth(
 
   // Create our own lockfile
   if (DEBUG) debugLog('Setting up OAuth callback server', { port: callbackPort })
-  const { server, waitForAuthCode, authCompletedPromise } = setupOAuthCallbackServerWithLongPoll({
+  const { server, waitForAuthCode, authCompletedPromise, serverReadyPromise } = setupOAuthCallbackServerWithLongPoll({
     port: callbackPort,
     path: '/oauth/callback',
     events,
   })
 
+  // Wait for the server to be fully started
+  log('Waiting for server to start...')
+  await serverReadyPromise
+  log('Server is ready')
+
   // Get the actual port the server is running on
-  const address = server.address() as AddressInfo
-  const actualPort = address.port
+  const address = server.address()
+  log('Server address:', address)
+  if (!address || typeof address === 'string') {
+    throw new Error(`Unexpected server address: ${address}`)
+  }
+  const actualPort = (address as AddressInfo).port
   if (DEBUG) debugLog('OAuth callback server running', { port: actualPort })
 
   log(`Creating lockfile for server ${serverUrlHash} with process ${process.pid} on port ${actualPort}`)
