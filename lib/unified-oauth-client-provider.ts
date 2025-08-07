@@ -15,10 +15,25 @@ import { sanitizeUrl } from 'strict-url-sanitise'
 import { randomUUID } from 'node:crypto'
 import { createLazyAuthCoordinator, AuthCoordinator } from './coordination'
 import { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import {
+  OAuthError,
+  OAuthTokenError,
+  OAuthAuthenticationError,
+  OAuthConfigError,
+  validateTokens,
+  validateClientInformation,
+  isTokenExpired,
+  TransportStrategy,
+  CredentialScope,
+  isValidCredentialScope,
+  ValidatedUnifiedOAuthOptions,
+  validateOptions,
+  AuthenticationState
+} from './oauth-types'
 
 export interface UnifiedOAuthProviderOptions extends OAuthProviderOptions {
   autoAuthenticate?: boolean
-  transportStrategy?: 'sse-only' | 'http-only' | 'sse-first' | 'http-first'
+  transportStrategy?: TransportStrategy
 }
 
 /**
@@ -26,45 +41,38 @@ export interface UnifiedOAuthProviderOptions extends OAuthProviderOptions {
  * This is a single implementation that includes all features from both providers.
  */
 export class UnifiedOAuthClientProvider implements OAuthClientProvider {
-  private serverUrlHash: string
-  private callbackPath: string
-  private clientName: string
-  private clientUri: string
-  private softwareId: string
-  private softwareVersion: string
-  private staticOAuthClientMetadata: StaticOAuthClientMetadata
-  private staticOAuthClientInfo: StaticOAuthClientInformationFull
-  private authorizeResource: string | undefined
-  private _state: string
+  private readonly serverUrlHash: string
+  private readonly validatedOptions: ValidatedUnifiedOAuthOptions
+  private readonly _state: string
+  private readonly events: EventEmitter
   
   // Enhanced features
   private authCoordinator?: AuthCoordinator
-  private authInitialized = false
-  private authenticationPromise?: Promise<void>
-  private events: EventEmitter
   private authServer?: Server
-  private unifiedOptions: UnifiedOAuthProviderOptions
+  private authenticationPromise?: Promise<void>
+  private authState: AuthenticationState = {
+    isAuthenticating: false,
+    isAuthenticated: false
+  }
 
   constructor(readonly options: UnifiedOAuthProviderOptions) {
+    // Validate options
+    try {
+      this.validatedOptions = validateOptions(options as Record<string, unknown>)
+    } catch (error) {
+      throw new OAuthConfigError(`Invalid provider options: ${error instanceof Error ? error.message : 'Unknown error'}`)
+    }
+    
     // Initialize base properties
-    this.serverUrlHash = getServerUrlHash(options.serverUrl)
-    this.callbackPath = options.callbackPath || '/oauth/callback'
-    this.clientName = options.clientName || 'MCP CLI Client'
-    this.clientUri = options.clientUri || 'https://github.com/modelcontextprotocol/mcp-cli'
-    this.softwareId = options.softwareId || '2e6dc280-f3c3-4e01-99a7-8181dbd1d23d'
-    this.softwareVersion = options.softwareVersion || MCP_REMOTE_VERSION
-    this.staticOAuthClientMetadata = options.staticOAuthClientMetadata
-    this.staticOAuthClientInfo = options.staticOAuthClientInfo
-    this.authorizeResource = options.authorizeResource
+    this.serverUrlHash = getServerUrlHash(this.validatedOptions.serverUrl)
     this._state = randomUUID()
     
     // Initialize enhanced features
-    this.unifiedOptions = options
     this.events = new EventEmitter()
   }
 
   get redirectUrl(): string {
-    return `http://${this.options.host}:${this.options.callbackPort}${this.callbackPath}`
+    return `http://${this.validatedOptions.host}:${this.validatedOptions.callbackPort}${this.validatedOptions.callbackPath}`
   }
 
   get clientMetadata() {
@@ -73,11 +81,11 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
       token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
-      client_name: this.clientName,
-      client_uri: this.clientUri,
-      software_id: this.softwareId,
-      software_version: this.softwareVersion,
-      ...this.staticOAuthClientMetadata,
+      client_name: this.validatedOptions.clientName,
+      client_uri: this.validatedOptions.clientUri,
+      software_id: this.validatedOptions.softwareId,
+      software_version: this.validatedOptions.softwareVersion,
+      ...this.validatedOptions.staticOAuthClientMetadata,
     }
   }
 
@@ -87,17 +95,32 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
 
   async clientInformation(): Promise<OAuthClientInformationFull | undefined> {
     if (DEBUG) debugLog('Reading client info')
-    if (this.staticOAuthClientInfo) {
+    if (this.validatedOptions.staticOAuthClientInfo) {
       if (DEBUG) debugLog('Returning static client info')
-      return this.staticOAuthClientInfo
+      return this.validatedOptions.staticOAuthClientInfo
     }
-    const clientInfo = await readJsonFile<OAuthClientInformationFull>(
-      this.serverUrlHash,
-      'client_info.json',
-      OAuthClientInformationFullSchema,
-    )
-    if (DEBUG) debugLog('Client info result:', clientInfo ? 'Found' : 'Not found')
-    return clientInfo
+    
+    try {
+      const clientInfo = await readJsonFile<OAuthClientInformationFull>(
+        this.serverUrlHash,
+        'client_info.json',
+        OAuthClientInformationFullSchema,
+      )
+      
+      if (clientInfo) {
+        // Validate the loaded client information
+        return validateClientInformation(clientInfo)
+      }
+      
+      if (DEBUG) debugLog('Client info result: Not found')
+      return undefined
+    } catch (error) {
+      if (error instanceof OAuthConfigError) {
+        throw error
+      }
+      if (DEBUG) debugLog('Error reading client info:', error)
+      return undefined
+    }
   }
 
   async saveClientInformation(clientInformation: OAuthClientInformationFull): Promise<void> {
@@ -115,81 +138,110 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
     }
 
     // If we're already in the authentication process, just return null
-    if (this.authenticationPromise) {
+    if (this.authState.isAuthenticating) {
       if (DEBUG) debugLog('UnifiedProvider: Already authenticating, returning null')
-      return null
+      return undefined
     }
 
-    // Try to read tokens from storage
-    const tokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
+    try {
+      // Try to read tokens from storage
+      const tokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
 
-    if (DEBUG) {
       if (tokens) {
-        const timeLeft = tokens.expires_in || 0
-        if (typeof tokens.expires_in !== 'number' || tokens.expires_in < 0) {
-          debugLog('⚠️ WARNING: Invalid expires_in detected while reading tokens ⚠️', {
-            expiresIn: tokens.expires_in,
-            tokenObject: JSON.stringify(tokens),
-            stack: new Error('Invalid expires_in value').stack,
+        // Validate tokens
+        const validatedTokens = validateTokens(tokens)
+        
+        // Check if tokens are expired
+        if (isTokenExpired(validatedTokens, 300)) { // 5 minute buffer
+          if (DEBUG) debugLog('Tokens are expired or expiring soon')
+          
+          // If auto-authenticate is enabled, trigger re-authentication
+          if (this.validatedOptions.autoAuthenticate && !this.authState.isAuthenticated) {
+            log('Tokens expired, triggering re-authentication...')
+            await this.ensureAuthenticated()
+            
+            // Return new tokens after authentication
+            const newTokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
+            return newTokens ? validateTokens(newTokens) : undefined
+          }
+        }
+        
+        if (DEBUG) {
+          debugLog('Token result:', {
+            found: true,
+            hasAccessToken: !!validatedTokens.access_token,
+            hasRefreshToken: !!validatedTokens.refresh_token,
+            expiresIn: validatedTokens.expires_in ? `${validatedTokens.expires_in} seconds` : 'unknown',
+            isExpired: isTokenExpired(validatedTokens)
           })
         }
-        debugLog('Token result:', {
-          found: true,
-          hasAccessToken: !!tokens.access_token,
-          hasRefreshToken: !!tokens.refresh_token,
-          expiresIn: `${timeLeft} seconds`,
-          isExpired: timeLeft <= 0,
-          expiresInValue: tokens.expires_in,
-        })
-      } else {
-        debugLog('Token result: Not found')
+        
+        return validatedTokens
       }
-    }
 
-    // If no tokens and auto-authenticate is enabled, trigger authentication
-    if (!tokens && this.unifiedOptions.autoAuthenticate !== false && !this.authInitialized) {
-      log('No tokens found, triggering automatic authentication...')
-      await this.ensureAuthenticated()
-      // Return tokens after authentication
-      const newTokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
-      if (DEBUG) debugLog('UnifiedProvider: tokens after auth:', newTokens ? 'Found' : 'Not found')
-      return newTokens
-    }
+      if (DEBUG) debugLog('Token result: Not found')
 
-    return tokens
+      // If no tokens and auto-authenticate is enabled, trigger authentication
+      if (this.validatedOptions.autoAuthenticate && !this.authState.isAuthenticated) {
+        log('No tokens found, triggering automatic authentication...')
+        await this.ensureAuthenticated()
+        
+        // Return tokens after authentication
+        const newTokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
+        return newTokens ? validateTokens(newTokens) : undefined
+      }
+
+      return undefined
+    } catch (error) {
+      if (error instanceof OAuthTokenError) {
+        log(`Invalid tokens detected: ${error.message}`)
+        // Optionally trigger re-authentication
+        if (this.validatedOptions.autoAuthenticate) {
+          await this.ensureAuthenticated()
+          const newTokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
+          return newTokens ? validateTokens(newTokens) : undefined
+        }
+      }
+      throw error
+    }
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
+    // Validate tokens before saving
+    const validatedTokens = validateTokens(tokens)
+    
     if (DEBUG) {
-      const timeLeft = tokens.expires_in || 0
-      if (typeof tokens.expires_in !== 'number' || tokens.expires_in < 0) {
-        debugLog('⚠️ WARNING: Invalid expires_in detected in tokens ⚠️', {
-          expiresIn: tokens.expires_in,
-          tokenObject: JSON.stringify(tokens),
-          stack: new Error('Invalid expires_in value').stack,
-        })
-      }
       debugLog('Saving tokens', {
-        hasAccessToken: !!tokens.access_token,
-        hasRefreshToken: !!tokens.refresh_token,
-        expiresIn: `${timeLeft} seconds`,
-        expiresInValue: tokens.expires_in,
+        hasAccessToken: !!validatedTokens.access_token,
+        hasRefreshToken: !!validatedTokens.refresh_token,
+        expiresIn: validatedTokens.expires_in ? `${validatedTokens.expires_in} seconds` : 'unknown',
+        isExpired: isTokenExpired(validatedTokens)
       })
     }
-    await writeJsonFile(this.serverUrlHash, 'tokens.json', tokens)
+    
+    await writeJsonFile(this.serverUrlHash, 'tokens.json', validatedTokens)
+    
+    // Update authentication state
+    this.authState.isAuthenticated = true
+    this.authState.lastAuthTime = new Date()
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
-    if (this.authorizeResource) {
-      authorizationUrl.searchParams.set('resource', this.authorizeResource)
+    if (!authorizationUrl || !(authorizationUrl instanceof URL)) {
+      throw new OAuthAuthenticationError('Invalid authorization URL')
+    }
+    
+    if (this.validatedOptions.authorizeResource) {
+      authorizationUrl.searchParams.set('resource', this.validatedOptions.authorizeResource)
     }
 
-    log(`\nPlease authorize this client by visiting:\n${authorizationUrl.toString()}\n`)
+    const urlString = authorizationUrl.toString()
+    log(`\nPlease authorize this client by visiting:\n${urlString}\n`)
 
-    if (DEBUG) debugLog('Redirecting to authorization URL', authorizationUrl.toString())
+    if (DEBUG) debugLog('Redirecting to authorization URL', urlString)
 
     try {
-      await open(sanitizeUrl(authorizationUrl.toString()))
+      await open(sanitizeUrl(urlString))
       log('Browser opened automatically.')
     } catch (error) {
       log('Could not open browser automatically. Please copy and paste the URL above into your browser.')
@@ -209,36 +261,43 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
     return verifier
   }
 
-  async invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier'): Promise<void> {
+  async invalidateCredentials(scope: CredentialScope): Promise<void> {
+    if (!isValidCredentialScope(scope)) {
+      throw new OAuthConfigError(`Invalid credential scope: ${scope}`)
+    }
+    
     if (DEBUG) debugLog(`Invalidating credentials: ${scope}`)
 
-    switch (scope) {
-      case 'all':
-        await Promise.all([
-          deleteConfigFile(this.serverUrlHash, 'client_info.json'),
-          deleteConfigFile(this.serverUrlHash, 'tokens.json'),
-          deleteConfigFile(this.serverUrlHash, 'code_verifier.txt'),
-        ])
-        if (DEBUG) debugLog('All credentials invalidated')
-        break
+    try {
+      switch (scope) {
+        case 'all':
+          await Promise.all([
+            deleteConfigFile(this.serverUrlHash, 'client_info.json'),
+            deleteConfigFile(this.serverUrlHash, 'tokens.json'),
+            deleteConfigFile(this.serverUrlHash, 'code_verifier.txt'),
+          ])
+          this.authState.isAuthenticated = false
+          if (DEBUG) debugLog('All credentials invalidated')
+          break
 
-      case 'client':
-        await deleteConfigFile(this.serverUrlHash, 'client_info.json')
-        if (DEBUG) debugLog('Client information invalidated')
-        break
+        case 'client':
+          await deleteConfigFile(this.serverUrlHash, 'client_info.json')
+          if (DEBUG) debugLog('Client information invalidated')
+          break
 
-      case 'tokens':
-        await deleteConfigFile(this.serverUrlHash, 'tokens.json')
-        if (DEBUG) debugLog('OAuth tokens invalidated')
-        break
+        case 'tokens':
+          await deleteConfigFile(this.serverUrlHash, 'tokens.json')
+          this.authState.isAuthenticated = false
+          if (DEBUG) debugLog('OAuth tokens invalidated')
+          break
 
-      case 'verifier':
-        await deleteConfigFile(this.serverUrlHash, 'code_verifier.txt')
-        if (DEBUG) debugLog('Code verifier invalidated')
-        break
-
-      default:
-        throw new Error(`Unknown credential scope: ${scope}`)
+        case 'verifier':
+          await deleteConfigFile(this.serverUrlHash, 'code_verifier.txt')
+          if (DEBUG) debugLog('Code verifier invalidated')
+          break
+      }
+    } catch (error) {
+      throw new OAuthError(`Failed to invalidate credentials: ${error instanceof Error ? error.message : 'Unknown error'}`, 'INVALIDATE_ERROR', error)
     }
   }
 
@@ -248,15 +307,21 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
   async ensureAuthenticated(): Promise<void> {
     log('UnifiedProvider: ensureAuthenticated called')
     
-    // Check if tokens already exist
-    const existingTokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
-    if (existingTokens?.access_token) {
-      log('Tokens already exist, skipping authentication')
-      if (DEBUG) debugLog('Existing tokens:', existingTokens)
-      return
+    // Check if already authenticated
+    if (this.authState.isAuthenticated) {
+      // Verify tokens still exist and are valid
+      try {
+        const tokens = await this.tokens()
+        if (tokens && !isTokenExpired(tokens)) {
+          if (DEBUG) debugLog('Already authenticated with valid tokens')
+          return
+        }
+      } catch (error) {
+        if (DEBUG) debugLog('Error checking existing tokens:', error)
+      }
     }
     
-    log('No existing tokens found, need to authenticate')
+    log('Need to authenticate')
 
     // If authentication is already in progress, wait for it
     if (this.authenticationPromise) {
@@ -264,12 +329,22 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
       return this.authenticationPromise
     }
 
+    // Update state
+    this.authState.isAuthenticating = true
+    this.authState.authError = undefined
+
     // Start authentication process
     this.authenticationPromise = this._performAuthentication()
     
     try {
       await this.authenticationPromise
+      this.authState.isAuthenticated = true
+      this.authState.lastAuthTime = new Date()
+    } catch (error) {
+      this.authState.authError = error instanceof Error ? error : new Error('Unknown authentication error')
+      throw error
     } finally {
+      this.authState.isAuthenticating = false
       this.authenticationPromise = undefined
     }
   }
@@ -279,80 +354,101 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
    */
   private async _performAuthentication(): Promise<void> {
     log('Starting automatic authentication flow...')
-    log(`Server URL: ${this.options.serverUrl}`)
+    log(`Server URL: ${this.validatedOptions.serverUrl}`)
     log(`Server URL Hash: ${this.serverUrlHash}`)
-    log(`Callback Port: ${this.options.callbackPort}`)
+    log(`Callback Port: ${this.validatedOptions.callbackPort}`)
     
-    // Create auth coordinator if not exists
-    if (!this.authCoordinator) {
-      log('Creating auth coordinator...')
-      this.authCoordinator = createLazyAuthCoordinator(
-        this.serverUrlHash,
-        this.options.callbackPort,
-        this.events
-      )
-    }
-
-    // Initialize authentication
-    log('Calling authCoordinator.initializeAuth()...')
-    const authState = await this.authCoordinator.initializeAuth()
-    log('Auth state received:', { skipBrowserAuth: authState.skipBrowserAuth, hasServer: !!authState.server })
-    this.authServer = authState.server
-
-    // If auth was completed by another instance, just use the tokens from disk
-    if (authState.skipBrowserAuth) {
-      log('Authentication was completed by another instance - using tokens from disk')
-      // Wait a bit to ensure tokens are saved to disk
-      await new Promise((resolve) => setTimeout(resolve, 1000))
-      this.authInitialized = true
-      return
-    }
-
-    // Create auth initializer for connectToRemoteServer
-    const authInitializer = async () => ({
-      waitForAuthCode: authState.waitForAuthCode,
-      skipBrowserAuth: authState.skipBrowserAuth,
-    })
-
-    // Import connectToRemoteServer for auth flow
-    const { connectToRemoteServer } = await import('./utils.js')
-    
-    // Connect to remote server to trigger authentication
-    let transport: Transport | null = null
     try {
-      log('Connecting to server to trigger authentication...')
-      log(`Using transport strategy: ${this.unifiedOptions.transportStrategy || 'http-first'}`)
+      // Create auth coordinator if not exists
+      if (!this.authCoordinator) {
+        log('Creating auth coordinator...')
+        this.authCoordinator = createLazyAuthCoordinator(
+          this.serverUrlHash,
+          this.validatedOptions.callbackPort,
+          this.events
+        )
+      }
+
+      // Initialize authentication
+      log('Calling authCoordinator.initializeAuth()...')
+      const authState = await this.authCoordinator.initializeAuth()
+      log('Auth state received:', { skipBrowserAuth: authState.skipBrowserAuth, hasServer: !!authState.server })
+      this.authServer = authState.server
+
+      // If auth was completed by another instance, just use the tokens from disk
+      if (authState.skipBrowserAuth) {
+        log('Authentication was completed by another instance - using tokens from disk')
+        // Wait a bit to ensure tokens are saved to disk
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+        
+        // Verify tokens exist
+        const tokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
+        if (!tokens) {
+          throw new OAuthAuthenticationError('Expected tokens from another instance but none found')
+        }
+        
+        validateTokens(tokens)
+        return
+      }
+
+      // Create auth initializer for connectToRemoteServer
+      const authInitializer = async () => ({
+        waitForAuthCode: authState.waitForAuthCode,
+        skipBrowserAuth: authState.skipBrowserAuth,
+      })
+
+      // Import connectToRemoteServer for auth flow
+      const { connectToRemoteServer } = await import('./utils.js')
       
-      transport = await connectToRemoteServer(
-        null,
-        this.options.serverUrl,
-        this,
-        {},
-        authInitializer,
-        this.unifiedOptions.transportStrategy || 'http-first',
-        new Set(),
-        { skipReconnectAfterAuth: true }
-      )
-      
-      log('Authentication completed successfully')
-      this.authInitialized = true
-      
-      // Wait for tokens to be saved
-      await new Promise(resolve => setTimeout(resolve, 500))
-      
-    } catch (error: any) {
-      log(`Authentication failed: ${error}`)
-      console.error('Full authentication error:', error)
-      throw error
-    } finally {
-      // Close the transport if it was opened
-      if (transport) {
-        try {
-          await transport.close()
-        } catch (closeError) {
-          if (DEBUG) debugLog('Error closing transport after auth', closeError)
+      // Connect to remote server to trigger authentication
+      let transport: Transport | null = null
+      try {
+        log('Connecting to server to trigger authentication...')
+        log(`Using transport strategy: ${this.validatedOptions.transportStrategy}`)
+        
+        transport = await connectToRemoteServer(
+          null,
+          this.validatedOptions.serverUrl,
+          this,
+          {},
+          authInitializer,
+          this.validatedOptions.transportStrategy,
+          new Set(),
+          { skipReconnectAfterAuth: true }
+        )
+        
+        log('Authentication completed successfully')
+        
+        // Wait for tokens to be saved
+        await new Promise(resolve => setTimeout(resolve, 500))
+        
+        // Verify tokens were saved
+        const savedTokens = await readJsonFile<OAuthTokens>(this.serverUrlHash, 'tokens.json', OAuthTokensSchema)
+        if (!savedTokens) {
+          throw new OAuthAuthenticationError('Authentication completed but no tokens were saved')
+        }
+        
+        validateTokens(savedTokens)
+        
+      } finally {
+        // Close the transport if it was opened
+        if (transport) {
+          try {
+            await transport.close()
+          } catch (closeError) {
+            if (DEBUG) debugLog('Error closing transport after auth', closeError)
+          }
         }
       }
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error'
+      log(`Authentication failed: ${errorMessage}`)
+      
+      if (error instanceof OAuthError) {
+        throw error
+      }
+      
+      throw new OAuthAuthenticationError(`Authentication flow failed: ${errorMessage}`, error)
     }
   }
 
@@ -376,6 +472,13 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
     
     // Clean up event listeners
     this.events.removeAllListeners()
+  }
+
+  /**
+   * Get current authentication state
+   */
+  getAuthenticationState(): Readonly<AuthenticationState> {
+    return { ...this.authState }
   }
 
   /**
