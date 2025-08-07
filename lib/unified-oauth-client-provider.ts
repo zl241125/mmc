@@ -58,7 +58,7 @@ export class UnifiedOAuthClientProvider implements OAuthClientProvider {
   constructor(readonly options: UnifiedOAuthProviderOptions) {
     // Validate options
     try {
-      this.validatedOptions = validateOptions(options as Record<string, unknown>)
+      this.validatedOptions = validateOptions(options as unknown as Record<string, unknown>)
     } catch (error) {
       throw new OAuthConfigError(`Invalid provider options: ${error instanceof Error ? error.message : 'Unknown error'}`)
     }
