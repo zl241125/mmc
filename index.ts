@@ -1,16 +1,16 @@
 import { ChatOpenAI } from "@langchain/openai";
 import { createReactAgent } from "@langchain/langgraph/prebuilt";
 import { MultiServerMCPClient } from "@langchain/mcp-adapters";
-import { UnifiedOAuthClientProvider } from './lib/unified-oauth-client-provider'
+import { OAuthClientProvider } from './mcp-remote-oauth-client-provider/dist/index.js'
 
 import dotenv from 'dotenv';
-import { EnhancedNodeOAuthClientProvider } from "./lib/enhanced-node-oauth-client-provider";
 dotenv.config();
 
 // Initialize the ChatOpenAI model
 const model = new ChatOpenAI({
   // model: "kimi-k2-250711",
-  model: "doubao-seed-1-6-250615",
+  // model: "doubao-seed-1-6-250615",
+  model: "google-claude-sonnet-4",
   configuration: {
     baseURL: process.env.OPENAI_API_BASE,
     apiKey: process.env.VOLCES_API_KEY
@@ -22,19 +22,18 @@ const model = new ChatOpenAI({
 const serverUrl = "https://fms.666444.best/mcp"
 const callbackPort = 12334
 
-// Create unified OAuth provider with automatic authentication
-const authProvider = EnhancedNodeOAuthClientProvider.createWithAutoAuth({
+// Create OAuth provider with automatic authentication using the new library
+const authProvider = OAuthClientProvider.createWithAutoAuth({
   serverUrl,
   callbackPort,
   host: "localhost",
   clientName: 'MCP CLI Client',
-  // autoAuthenticate: true is the default, so we don't need to specify it
 })
 
 const client = new MultiServerMCPClient({
   mcpServers: {
     feishu: {
-      url:"https://fms.666444.best/mcp",
+      url:serverUrl,
       authProvider
     },
   },
@@ -78,12 +77,13 @@ try {
   console.log('\n🚀 Starting agent execution...\n');
   
   const stream = await agent.stream({
-    messages: [{ role: "user", content: "https://gcn8oibd0q4p.feishu.cn/docx/EIS9dq6C6o1udbxJX9xcbxEMndd，写篇日记，保存到这个文档，内容随机" }],
+    messages: [{ role: "user", content: "我的飞书用户名是什么？" }],
   });
   
   let finalResponse = null;
   
   for await (const chunk of stream) {
+    console.log("chunk===========\n",JSON.stringify(chunk))
     // Print each step of the agent's execution
     if (chunk.agent) {
       const agentMessage = chunk.agent.messages[chunk.agent.messages.length - 1];

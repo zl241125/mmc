@@ -11,9 +11,9 @@
     "start:debug": "set DEBUG=true && tsx index.ts"
   },
   "dependencies": {
-    "@langchain/langgraph": "^0.4.3",
+    "@langchain/langgraph": "^0.4.4",
     "@langchain/mcp-adapters": "^0.6.0",
-    "@langchain/openai": "^0.6.4",
+    "@langchain/openai": "^0.6.7",
     "dotenv": "^17.2.1",
     "express": "^5.1.0",
     "langchain": "^0.3.30",
@@ -30,9 +30,9 @@
   "devDependencies": {
     "@modelcontextprotocol/sdk": "https://pkg.pr.new/geelen/typescript-sdk/@modelcontextprotocol/sdk@877f4bf",
     "@types/express": "^5.0.3",
-    "@types/node": "^24.2.0",
+    "@types/node": "^24.2.1",
     "ts-node": "^10.9.2",
-    "tsx": "^4.20.3",
+    "tsx": "^4.20.4",
     "prettier": "^3.6.2",
     "tsup": "^8.5.0",
     "typescript": "^5.9.2"
